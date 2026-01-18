@@ -1,0 +1,29 @@
+{
+  "name": "stitcher_worker",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "start": "node dist/index.js",
+    "dev": "tsx watch index.ts",
+    "build": "tsc"
+  },
+  "keywords": [],
+  "author": "Ashutosh Panigrahi",
+  "license": "ISC",
+  "type": "module",
+  "devDependencies": {
+    "@types/aws-lambda": "^8.10.159",
+    "@types/node": "^25.0.3",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.970.0",
+    "@aws-sdk/client-s3": "^3.958.0",
+    "@aws-sdk/client-sqs": "^3.960.0",
+    "@aws-sdk/lib-dynamodb": "^3.970.0",
+    "@aws-sdk/lib-storage": "^3.958.0",
+    "@aws-sdk/s3-request-presigner": "^3.958.0"
+  }
+}
