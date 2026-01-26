@@ -32,7 +32,9 @@ import {
   type GetCommandOutput,
 } from "@aws-sdk/lib-dynamodb";
 
-const sqsClient = new SQSClient({});
+const sqsClient = new SQSClient({
+  useQueueUrlAsEndpoint: false,
+});
 const s3client = new S3Client({});
 const client = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(client);
@@ -108,211 +110,250 @@ async function main() {
   });
 
   while (!shuttingDown) {
-    const receiveParams = {
-      QueueUrl: SQS3_CHECKER_QUEUE_URL,
-      MaxNumberOfMessages: 1,
-      WaitTimeSeconds: 20,
-    };
+    try {
+      const receiveParams = {
+        QueueUrl: SQS3_CHECKER_QUEUE_URL,
+        MaxNumberOfMessages: 1,
+        WaitTimeSeconds: 20,
+      };
 
-    const receiveCommand = new ReceiveMessageCommand(receiveParams);
-    const { Messages } = await sqsClient.send(receiveCommand);
+      const receiveCommand = new ReceiveMessageCommand(receiveParams);
+      const { Messages } = await sqsClient.send(receiveCommand);
 
-    if (!Messages || Messages.length === 0) {
-      console.log("No messages received.");
-      continue;
-    }
+      if (!Messages || Messages.length === 0) {
+        console.log("No messages received.");
+        cleanupMessage(heartbeatIntervalId, watchDogId);
+        continue;
+      }
 
-    const message = Messages[0];
-    if (
-      !message ||
-      !message.Body ||
-      message.Body.length === 0 ||
-      !message.ReceiptHandle
-    ) {
-      console.log("Message body is empty or receipt handle is missing.");
-      continue;
-    }
+      const message = Messages[0];
+      if (
+        !message ||
+        !message.Body ||
+        message.Body.length === 0 ||
+        !message.ReceiptHandle
+      ) {
+        console.log("Message body is empty or receipt handle is missing.");
+        cleanupMessage(heartbeatIntervalId, watchDogId);
+        continue;
+      }
 
-    const SQS_MESSAGE_RECEIPT_HANDLE = message.ReceiptHandle;
-    heartbeatIntervalId = sendHeartBeatOnInterval(
-      SQS_MESSAGE_RECEIPT_HANDLE,
-      SQS3_CHECKER_QUEUE_URL,
-    );
-    watchDogId = runWatchDog(controller);
+      const SQS_MESSAGE_RECEIPT_HANDLE = message.ReceiptHandle;
+      heartbeatIntervalId = sendHeartBeatOnInterval(
+        SQS_MESSAGE_RECEIPT_HANDLE,
+        SQS3_CHECKER_QUEUE_URL,
+      );
+      watchDogId = runWatchDog(controller);
 
-    const messageBody: S3Event = JSON.parse(message.Body);
-    console.log("Received message:", messageBody);
+      const messageBody = JSON.parse(message.Body);
+      console.log("Received message:", messageBody);
 
-    const s3Records = messageBody.Records[0];
+      if (messageBody?.Event === "s3:TestEvent") {
+        console.log("S3 TestEvent received. Skipping processing.");
+        deleteMessageFromQueue(
+          SQS3_CHECKER_QUEUE_URL,
+          SQS_MESSAGE_RECEIPT_HANDLE,
+        );
+        cleanupMessage(heartbeatIntervalId, watchDogId);
+        continue;
+      }
 
-    if (!messageBody || !s3Records) {
-      console.log("Message body is incomplete.");
-      continue;
-    }
+      if (
+        !messageBody?.Records ||
+        !Array.isArray(messageBody.Records) ||
+        messageBody.Records.length === 0
+      ) {
+        console.warn(
+          "Unknown or malformed SQS message, skipping:",
+          messageBody,
+        );
+        deleteMessageFromQueue(
+          SQS3_CHECKER_QUEUE_URL,
+          SQS_MESSAGE_RECEIPT_HANDLE,
+        );
+        cleanupMessage(heartbeatIntervalId, watchDogId);
+        continue;
+      }
 
-    const allowedEvents = new Set([
-      "ObjectCreated:Put",
-      "ObjectCreated:Post",
-      "ObjectCreated:CompleteMultipartUpload",
-    ]);
+      const s3Records = (messageBody as S3Event).Records[0];
 
-    if (!allowedEvents.has(s3Records.eventName)) {
-      console.log(`Ignoring event: ${s3Records.eventName}`);
-      return; //delete the message from the queue by returning without processing
-    }
+      if (!messageBody || !s3Records) {
+        console.log("Message body is incomplete.");
+        cleanupMessage(heartbeatIntervalId, watchDogId);
+        continue;
+      }
 
-    const objectKey = s3Records.s3.object.key;
-    const parts = objectKey.split("/").filter(Boolean);
-    const albumId = parts[0];
-    const fileId = parts[1];
-    const requestedHeight = parts[2];
+      const allowedEvents = new Set([
+        "ObjectCreated:Put",
+        "ObjectCreated:Post",
+        "ObjectCreated:CompleteMultipartUpload",
+      ]);
 
-    if (
-      !objectKey ||
-      !parts ||
-      parts.length < 4 ||
-      !albumId ||
-      !fileId ||
-      !requestedHeight
-    ) {
-      throw new Error("Invalid S3 object key format.");
-    }
+      if (!allowedEvents.has(s3Records.eventName)) {
+        console.log(`Ignoring event: ${s3Records.eventName}`);
+        cleanupMessage(heartbeatIntervalId, watchDogId);
+        return;
+      }
 
-    const folderName = `${albumId}/${fileId}`;
+      const objectKey = s3Records.s3.object.key;
+      const parts = objectKey.split("/").filter(Boolean);
+      const albumId = parts[0];
+      const fileId = parts[1];
+      const requestedHeight = parts[2];
 
-    const fileItem: GetCommandOutput = await docClient.send(
-      new GetCommand({
-        TableName: DB_FILES_TABLE_NAME,
-        Key: {
-          fileId,
-        },
-      }),
-    );
+      if (
+        !objectKey ||
+        !parts ||
+        parts.length < 4 ||
+        !albumId ||
+        !fileId ||
+        !requestedHeight
+      ) {
+        console.warn("Invalid S3 object key format:", objectKey);
+        cleanupMessage(heartbeatIntervalId, watchDogId);
+        return;
+      }
 
-    if (!fileItem.Item) {
-      console.log("File item not found in the database.");
-      continue;
-    }
+      const folderName = `${albumId}/${fileId}/${requestedHeight}`;
 
-    const fileItemVideo: IFileTableItemVideo =
-      fileItem.Item as IFileTableItemVideo;
-
-    if (fileItemVideo.processingStatus === 2) {
-      console.log("File is already processed.");
-      await sqsClient.send(
-        new DeleteMessageCommand({
-          QueueUrl: SQS3_CHECKER_QUEUE_URL,
-          ReceiptHandle: SQS_MESSAGE_RECEIPT_HANDLE,
+      const fileItem: GetCommandOutput = await docClient.send(
+        new GetCommand({
+          TableName: DB_FILES_TABLE_NAME,
+          Key: {
+            fileId,
+          },
         }),
       );
-      continue;
-    }
 
-    const totalSegments = fileItemVideo.totalSegments;
+      if (!fileItem.Item) {
+        console.log("File item not found in the database.");
+        cleanupMessage(heartbeatIntervalId, watchDogId);
+        continue;
+      }
 
-    const segmentStatusArray =
-      fileItemVideo[
-        `total${requestedHeight as requestedHeightType}pSegmentsStatus`
-      ];
+      const fileItemVideo: IFileTableItemVideo =
+        fileItem.Item as IFileTableItemVideo;
 
-    if (!segmentStatusArray || segmentStatusArray.length === 0) {
-      throw new Error("Segment status array not found in dynamoDB");
-    }
-
-    if (segmentStatusArray.every((status) => status !== 2)) {
-      console.log("File is not processed.");
-      continue;
-    }
-
-    const signedUrls: string[] = [];
-
-    await Promise.all(
-      Array.from({ length: totalSegments }, async (_, i) => {
-        const signedUrl = await generatePresignedUrl(
-          S3_UNSTITCHED_BUCKET_NAME,
-          `${folderName}/${i === 0 ? "init.mp4" : `segment_${i}.m4s`}`,
+      if (fileItemVideo.processingStatus === 2) {
+        console.log("File is already processed.");
+        deleteMessageFromQueue(
+          SQS3_CHECKER_QUEUE_URL,
+          SQS_MESSAGE_RECEIPT_HANDLE,
         );
-        signedUrls.push(signedUrl);
-      }),
-    );
+        cleanupMessage(heartbeatIntervalId, watchDogId);
+        continue;
+      }
 
-    const uploadStream = new PassThrough();
+      const totalSegments = fileItemVideo.totalSegments;
 
-    const ffmpegPromise = new Promise((resolve, reject) => {
-      const ffmpegArgs = [
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "concat",
-        "-safe",
-        "0",
-        "-i",
-        "pipe:0",
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a:0",
-        "-c",
-        "copy",
-        "-movflags",
-        "+faststart",
-        "-f",
-        "mp4",
-        "pipe:1",
-      ];
+      const segmentStatusArray =
+        fileItemVideo[
+          `total${requestedHeight as requestedHeightType}pSegmentsStatus`
+        ];
 
-      const ffmpeg = spawn("ffmpeg", ffmpegArgs, { signal: signal });
-      ffmpeg.stdout.pipe(uploadStream);
-      const manifest = buildConcatManifest(signedUrls);
+      if (!segmentStatusArray || segmentStatusArray.length === 0) {
+        throw new Error("Segment status array not found in dynamoDB");
+      }
+      console.log("Segment status array:", segmentStatusArray);
+      if (!segmentStatusArray.every((status) => status === 2)) {
+        console.log("File is not processed completely.");
+        cleanupMessage(heartbeatIntervalId, watchDogId);
+        continue;
+      }
 
-      ffmpeg.stdin.write(manifest);
-      ffmpeg.stdin.end();
+      const signedUrls: string[] = [];
 
-      ffmpeg.stderr.on("data", (data) =>
-        console.error(`FFmpeg Error: ${data}`),
+      await Promise.all(
+        Array.from({ length: totalSegments }, async (_, i) => {
+          const signedUrl = await generatePresignedUrl(
+            S3_UNSTITCHED_BUCKET_NAME,
+            `${folderName}/${i === 0 ? "init.mp4" : `segment_${i}.m4s`}`,
+          );
+          signedUrls.push(signedUrl);
+        }),
       );
 
-      ffmpeg.on("close", (code) => {
-        if (code === 0) resolve(true);
-        else {
+      const uploadStream = new PassThrough();
+
+      const ffmpegPromise = new Promise((resolve, reject) => {
+        const ffmpegArgs = [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-protocol_whitelist",
+          "file,pipe,http,https,tcp,tls,crypto",
+          "-f",
+          "concat",
+          "-safe",
+          "0",
+          "-i",
+          "pipe:0",
+          "-map",
+          "0:v:0?",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-movflags",
+          "frag_keyframe+empty_moov+default_base_moof",
+          "-f",
+          "mp4",
+          "pipe:1",
+        ];
+
+        const ffmpeg = spawn("ffmpeg", ffmpegArgs, { signal: signal });
+        ffmpeg.stdout.pipe(uploadStream);
+        const manifest = buildConcatManifest(signedUrls);
+
+        ffmpeg.stdin.write(manifest);
+        ffmpeg.stdin.end();
+
+        ffmpeg.stderr.on("data", (data) =>
+          console.error(`FFmpeg Error: ${data}`),
+        );
+
+        ffmpeg.on("close", (code) => {
+          if (code === 0) resolve(true);
+          else {
+            uploadStream.destroy();
+            reject(new Error(`FFmpeg stitcher exited with code ${code}`));
+          }
+        });
+
+        ffmpeg.on("error", (err) => {
           uploadStream.destroy();
-          reject(new Error(`FFmpeg stitcher exited with code ${code}`));
-        }
+          reject(err);
+        });
       });
 
-      ffmpeg.on("error", (err) => {
-        uploadStream.destroy();
-        reject(err);
+      const upload = new Upload({
+        client: s3client,
+        params: {
+          Bucket: S3_PROCESSED_BUCKET_NAME,
+          Key: `${albumId}/${fileId}/${requestedHeight}.mp4`,
+          Body: uploadStream,
+          ContentType: "video/mp4",
+        },
+        abortController: controller,
+        leavePartsOnError: false,
       });
-    });
 
-    const upload = new Upload({
-      client: s3client,
-      params: {
-        Bucket: S3_PROCESSED_BUCKET_NAME,
-        Key: `${albumId}/${fileId}/${requestedHeight}.mp4`,
-        Body: uploadStream,
-        ContentType: "video/mp4",
-      },
-      abortController: controller,
-      leavePartsOnError: false,
-    });
+      await Promise.all([upload.done(), ffmpegPromise]);
+      console.log(
+        `Stitched file ${fileId} to S3 at ${albumId}/${fileId}/${requestedHeight}.mp4`,
+      );
 
-    await Promise.all([upload.done(), ffmpegPromise]);
-    console.log(
-      `Stitched file ${fileId} to S3 at ${albumId}/${fileId}/${requestedHeight}.mp4`,
-    );
+      stopHeartBeat(heartbeatIntervalId);
 
-    stopHeartBeat(heartbeatIntervalId);
-
-    await sqsClient.send(
-      new DeleteMessageCommand({
-        QueueUrl: SQS3_CHECKER_QUEUE_URL,
-        ReceiptHandle: SQS_MESSAGE_RECEIPT_HANDLE,
-      }),
-    );
-    console.log("FFmpeg stitcher completed successfully.");
+      deleteMessageFromQueue(
+        SQS3_CHECKER_QUEUE_URL,
+        SQS_MESSAGE_RECEIPT_HANDLE,
+      );
+      console.log("FFmpeg stitcher completed successfully.");
+    } catch (error) {
+      console.error("Error in stitching file:", error);
+      cleanupMessage(heartbeatIntervalId, watchDogId);
+    }
   }
 }
 
@@ -393,5 +434,21 @@ function runWatchDog(
 }
 
 function stopWatchDog(watchDogId: NodeJS.Timeout) {
+  if (watchDogId) clearTimeout(watchDogId);
+}
+
+function deleteMessageFromQueue(queueUrl: string, receiptHandle: string) {
+  const deleteCommand = new DeleteMessageCommand({
+    QueueUrl: queueUrl,
+    ReceiptHandle: receiptHandle,
+  });
+  sqsClient.send(deleteCommand);
+}
+
+function cleanupMessage(
+  heartbeatId?: NodeJS.Timeout,
+  watchDogId?: NodeJS.Timeout,
+) {
+  if (heartbeatId) clearInterval(heartbeatId);
   if (watchDogId) clearTimeout(watchDogId);
 }

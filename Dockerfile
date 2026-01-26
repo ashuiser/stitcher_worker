@@ -1,33 +1,23 @@
-FROM node:24-alpine AS builder1
-
-WORKDIR /tmp
-
-RUN apk add --no-cache curl tar xz && \
-    mkdir ffmpeglib && \
-    cd ffmpeglib && \
-    curl -L https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz -o ffmpeg.tar.xz && \
-    tar -xJf ffmpeg.tar.xz && \
-    mv ffmpeg-master-latest-linux64-gpl/bin/ffmpeg /tmp/ffmpeg
-
-FROM node:24-alpine AS builder2
-
+FROM node:24-bookworm AS build
 WORKDIR /app
 
 COPY package*.json ./
-RUN npm install
+RUN npm ci
 
 COPY tsconfig.json ./
-COPY index.ts ./
+COPY *.ts ./
+
 RUN npm run build
 
-FROM node:24-alpine AS runner
+FROM node:24-bookworm AS runner
+
+RUN apt-get update && \
+    apt-get install -y ffmpeg
 
 WORKDIR /app
 
+COPY --from=build /app/dist ./dist
 COPY package*.json ./
-RUN npm install --omit=dev
+RUN npm ci --omit=dev
 
-COPY --from=builder1 /tmp/ffmpeg /usr/local/bin/
-COPY --from=builder2 /app/dist ./
-
-CMD ["node", "index.js"]
+CMD ["node", "dist/index.js"]
